@@ -1,0 +1,71 @@
+name: SAIF AI Drive Auto-Cleanup
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+jobs:
+  cleanup-old-files:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Requests
+        run: pip install requests
+
+      - name: Delete Files Older Than 24 Hours
+        env:
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+        run: |
+          python3 - << 'EOF'
+          import os, requests
+          from datetime import datetime, timezone, timedelta
+
+          token_res = requests.post("https://oauth2.googleapis.com/token", data={
+              "client_id": os.environ["GDRIVE_CLIENT_ID"].strip(),
+              "client_secret": os.environ["GDRIVE_CLIENT_SECRET"].strip(),
+              "refresh_token": os.environ["GDRIVE_REFRESH_TOKEN"].strip(),
+              "grant_type": "refresh_token"
+          })
+          token_res.raise_for_status()
+          access_token = token_res.json()["access_token"]
+          headers = {"Authorization": f"Bearer {access_token}"}
+
+          cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+          folder_id = os.environ["GDRIVE_FOLDER_ID"].strip()
+          query = f"'{folder_id}' in parents and trashed = false and createdTime < '{cutoff}'"
+
+          res = requests.get(
+              "https://www.googleapis.com/drive/v3/files",
+              headers=headers,
+              params={
+                  "q": query,
+                  "fields": "files(id, name)",
+                  "supportsAllDrives": "true",
+                  "includeItemsFromAllDrives": "true"
+              }
+          )
+          res.raise_for_status()
+          files = res.json().get("files", [])
+
+          for f in files:
+              del_res = requests.delete(
+                  f"https://www.googleapis.com/drive/v3/files/{f['id']}?supportsAllDrives=true",
+                  headers=headers
+              )
+              if del_res.ok:
+                  print(f"Deleted: {f['name']}")
+              else:
+                  print(f"Failed to delete {f['name']}: {del_res.text}")
+
+          print(f"Cleanup complete. Total deleted: {len(files)}")
+    
+          EOF
