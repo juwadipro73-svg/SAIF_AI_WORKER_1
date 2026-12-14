@@ -71,7 +71,7 @@ function validatePayload(body) {
     if (typeof body.sourceZipFileId !== "string" || !body.sourceZipFileId.trim()) {
       throw httpError(400, "sourceZipFileId is required for apk_compile.");
     }
-    if (!['debug', 'release'].includes(String(body.buildType || "debug").toLowerCase())) {
+    if (!["debug", "release"].includes(String(body.buildType || "debug").toLowerCase())) {
       throw httpError(400, "buildType must be debug or release.");
     }
     totalSizeBytes = toFiniteNumber(body.totalSizeBytes, "totalSizeBytes", { required: true, integer: true });
@@ -105,10 +105,10 @@ function validatePayload(body) {
     if (totalSizeBytes < 0) throw httpError(400, "totalSizeBytes cannot be negative.");
   } else {
     if (fileSizeMb > MAX_ASSET_BYTES / (1024 * 1024)) {
-      throw httpError(413, "Total assets exceed 200 MB cloud limit; use local processing.");
+      throw httpError(413, "Total assets exceed 200 MB SAIF AI Server limit; switching to on-device processing.");
     }
     if (taskType === "apk" || taskType === "video") {
-      if (!sourceUrl) throw httpError(400, "source_url zaroori hai.");
+      if (!sourceUrl) throw httpError(400, "source_url is required.");
       totalSizeBytes = Math.ceil(fileSizeMb * 1024 * 1024);
     }
   }
@@ -117,10 +117,10 @@ function validatePayload(body) {
     return { taskType, fileSizeMb, durationSec, sourceUrl, outputName, routeToDevice: true };
   }
   if (totalSizeBytes > MAX_ASSET_BYTES) {
-    throw httpError(413, "Total assets exceed 200 MB cloud limit; use local processing.");
+    throw httpError(413, "Total assets exceed 200 MB SAIF AI Server limit; switching to on-device processing.");
   }
   if (durationSec > MAX_DURATION_SECONDS) {
-    throw httpError(400, "Video duration exceeds the 4 minute cloud limit (240 seconds).");
+    throw httpError(400, "Video duration exceeds the 4 minute SAIF AI Server limit (240 seconds).");
   }
   if (taskType === "video_compile" && toFiniteNumber(body.durationSec ?? body.duration_sec, "durationSec", { required: true }) <= 0) {
     throw httpError(400, "durationSec must be greater than 0 for video_compile.");
@@ -135,7 +135,7 @@ function validatePayload(body) {
     throw httpError(400, "totalSizeBytes must be greater than 0.");
   }
   if (taskType === "video" && durationSec > MAX_DURATION_SECONDS) {
-    throw httpError(400, "Video duration exceeds the 4 minute cloud limit (240 seconds).");
+    throw httpError(400, "Video duration exceeds the 4 minute SAIF AI Server limit (240 seconds).");
   }
   return { taskType, fileSizeMb, durationSec, sourceUrl, outputName, totalSizeBytes, routeToDevice: false };
 }
@@ -143,23 +143,31 @@ function validatePayload(body) {
 module.exports = async (req, res) => {
   setCors(res);
   if (req.method === "OPTIONS") return res.status(200).end();
-  if (req.method !== "POST") return res.status(405).json({ error: "Sirf POST request allowed hai." });
+  if (req.method !== "POST") return res.status(405).json({ error: "Only POST requests are allowed." });
 
   try {
     const uid = await authenticate(req);
     const body = parseBody(req);
     const validated = validatePayload(body);
-    const { taskType, fileSizeMb, durationSec, sourceUrl, outputName } = validated;
+    const { taskType, fileSizeMb, outputName, sourceUrl } = validated;
+
+    const adminUids = (process.env.ADMIN_UIDS || "")
+      .split(",")
+      .map((id) => id.trim())
+      .filter(Boolean);
+    const isAdmin = adminUids.includes(uid);
+    const parsedLimit = Number(process.env.DAILY_LIMIT);
+    const dailyLimit = Number.isInteger(parsedLimit) && parsedLimit > 0 ? parsedLimit : 18;
 
     // Keep the existing on-device routing policy for legacy, small video jobs.
     if (validated.routeToDevice) {
-      return res.status(200).json({ route: "device", reason: "Chhote HTML/JS tasks user ke phone par chalenge." });
+      return res.status(200).json({ route: "device", reason: "Lightweight task routed to SAIF AI On-Device Engine." });
     }
     if (taskType === "video" && fileSizeMb < 20) {
-      return res.status(200).json({ route: "device", reason: "20 MB se chhota video phone par hi render hoga." });
+      return res.status(200).json({ route: "device", reason: "Videos under 20 MB render faster on SAIF AI On-Device Engine." });
     }
     if (taskType === "motion_graphics_render" && validated.totalSizeBytes > MAX_ASSET_BYTES) {
-      throw httpError(413, "Total assets exceed 200 MB cloud limit; use local processing.");
+      throw httpError(413, "Total assets exceed 200 MB SAIF AI Server limit; switching to on-device processing.");
     }
 
     const db = getDatabaseConfig();
@@ -167,19 +175,19 @@ module.exports = async (req, res) => {
     if (activeJob?.started_at && Date.now() - activeJob.started_at < 20 * 60 * 1000) {
       return res.status(429).json({
         route: "blocked",
-        error: "Aapka ek task pehle se server par chal raha hai. Uske complete hone ka wait karo.",
+        error: "A task is already running on SAIF AI Server. Please wait for it to finish.",
         active_job_id: activeJob.job_id,
       });
     }
 
     const istDate = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
     const usedToday = Number((await dbGet(db, `users/${uid}/daily/${istDate}`)) || 0);
-    if (usedToday >= 18) {
+    if (!isAdmin && usedToday >= dailyLimit) {
       return res.status(200).json({
         route: "device",
-        reason: "Aaj ki 18 server requests poori ho gayi hain. Baaki kaam phone par hoga.",
+        reason: `Daily SAIF AI Server quota (${dailyLimit}) reached — continuing on SAIF AI On-Device Engine.`,
         used_today: usedToday,
-        daily_limit: 18,
+        daily_limit: dailyLimit,
       });
     }
 
@@ -187,7 +195,7 @@ module.exports = async (req, res) => {
       { owner: "juwadipro73-svg", repo: "SAIF_AI_WORKER_1", token: process.env.TOKEN_1?.trim() },
       { owner: "shaifgamer2-ux", repo: "SAIF_AI_WORKER_2", token: process.env.TOKEN_2?.trim() },
     ];
-    if (!workers[0].token || !workers[1].token) throw new Error("Worker dispatch tokens are not configured.");
+    if (!workers[0].token || !workers[1].token) throw new Error("SAIF AI Server dispatch tokens are not configured.");
 
     const currentCounter = Number((await dbGet(db, "balancer/counter")) || 0);
     const nextSlot = (currentCounter + 1) % 30;
@@ -234,7 +242,6 @@ module.exports = async (req, res) => {
                 user_id: uid,
                 job_id: jobId,
                 task_type: taskType,
-                // Retain the old scalar inputs for workers and clients using source_url.
                 source_url: sourceUrl,
                 output_name: finalOutputName,
                 lane: String(lane),
@@ -257,18 +264,22 @@ module.exports = async (req, res) => {
     if (!ok) {
       await dbDelete(db, `users/${uid}/active_job`);
       await dbPut(db, `jobs/${uid}/${jobId}/status`, "failed");
-      return res.status(502).json({ error: "Dono workers busy ya unreachable hain. Thodi der baad try karo." });
+      return res.status(502).json({ error: "SAIF AI Server is temporarily busy. Retrying or switching to on-device engine." });
     }
 
-    await dbPut(db, `users/${uid}/daily/${istDate}`, usedToday + 1);
+    const nextUsedToday = isAdmin ? usedToday : usedToday + 1;
+    if (!isAdmin) {
+      await dbPut(db, `users/${uid}/daily/${istDate}`, nextUsedToday);
+    }
+
     return res.status(200).json({
       route: "server",
       status: "queued",
       job_id: jobId,
-      worker: selectedWorker.repo,
+      worker: "SAIF AI Server",
       lane,
-      used_today: usedToday + 1,
-      remaining_today: 18 - (usedToday + 1),
+      used_today: nextUsedToday,
+      remaining_today: isAdmin ? 9999 : Math.max(0, dailyLimit - nextUsedToday),
     });
   } catch (error) {
     return sendError(res, error);
