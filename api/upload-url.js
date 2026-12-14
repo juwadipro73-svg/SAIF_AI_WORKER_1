@@ -4,6 +4,8 @@ const {
   parseBody,
   requiredEnv,
   authenticate,
+  getDatabaseConfig,
+  dbGet,
   sendError,
 } = require("../lib/api-shared");
 
@@ -11,11 +13,11 @@ module.exports = async (req, res) => {
   setCors(res);
   if (req.method === "OPTIONS") return res.status(200).end();
   if (req.method !== "POST") {
-    return res.status(405).json({ error: "Sirf POST request allowed hai." });
+    return res.status(405).json({ error: "Only POST requests are allowed." });
   }
 
   try {
-    await authenticate(req);
+    const uid = await authenticate(req);
     const body = parseBody(req);
     const filename = typeof body.filename === "string" ? body.filename.trim() : "";
     const mimeType = typeof body.mimeType === "string" ? body.mimeType.trim() : "";
@@ -28,7 +30,33 @@ module.exports = async (req, res) => {
       return res.status(400).json({ error: "Valid mimeType and positive integer sizeBytes are required." });
     }
     if (sizeBytes > MAX_ASSET_BYTES) {
-      return res.status(413).json({ error: "File exceeds 200 MB cloud limit; use local processing" });
+      return res.status(413).json({
+        route: "device",
+        error: "File exceeds 200 MB SAIF AI Server limit; switching to on-device processing.",
+      });
+    }
+
+    const adminUids = (process.env.ADMIN_UIDS || "")
+      .split(",")
+      .map((id) => id.trim())
+      .filter(Boolean);
+    const isAdmin = adminUids.includes(uid);
+    const parsedLimit = Number(process.env.DAILY_LIMIT);
+    const dailyLimit = Number.isInteger(parsedLimit) && parsedLimit > 0 ? parsedLimit : 18;
+
+    if (!isAdmin) {
+      const db = getDatabaseConfig();
+      const istDate = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+      const usedToday = Number((await dbGet(db, `users/${uid}/daily/${istDate}`)) || 0);
+      if (usedToday >= dailyLimit) {
+        return res.status(429).json({
+          route: "device",
+          code: "daily_limit_reached",
+          reason: `Daily SAIF AI Server quota (${dailyLimit}) reached — continuing on SAIF AI On-Device Engine.`,
+          used_today: usedToday,
+          daily_limit: dailyLimit,
+        });
+      }
     }
 
     const clientId = requiredEnv("GDRIVE_CLIENT_ID");
@@ -48,7 +76,7 @@ module.exports = async (req, res) => {
     });
     const tokenData = await tokenResponse.json().catch(() => ({}));
     if (!tokenResponse.ok || !tokenData.access_token) {
-      const error = new Error("Google Drive authentication failed.");
+      const error = new Error("SAIF AI Server storage authentication failed.");
       error.statusCode = 502;
       throw error;
     }
@@ -67,14 +95,14 @@ module.exports = async (req, res) => {
       }
     );
     if (!sessionResponse.ok) {
-      const error = new Error("Google Drive upload session could not be created.");
+      const error = new Error("SAIF AI Server upload session could not be created.");
       error.statusCode = 502;
       throw error;
     }
 
     const uploadUrl = sessionResponse.headers.get("location");
     if (!uploadUrl) {
-      const error = new Error("Google Drive did not return an upload session URL.");
+      const error = new Error("SAIF AI Server did not return an upload session URL.");
       error.statusCode = 502;
       throw error;
     }
