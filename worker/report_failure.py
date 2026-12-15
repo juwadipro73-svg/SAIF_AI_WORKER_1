@@ -1,9 +1,10 @@
 """Write the stable AI self-healing failure payload to Firebase RTDB."""
+import json
 import os
 import sys
 import time
-
-import requests
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
 
 from error_utils import actionable_log, error_summary, sanitize
 
@@ -13,7 +14,7 @@ def main():
     secret = os.environ["FIREBASE_DB_SECRET"].strip()
     user_id = os.environ["USER_ID"].strip()
     job_id = os.environ["JOB_ID"].strip()
-    path = "/".join(requests.utils.quote(part, safe="") for part in ("jobs", user_id, job_id))
+    path = "/".join(quote(part, safe="") for part in ("jobs", user_id, job_id))
     error_log = actionable_log()
     payload = {
         "status": "failed",
@@ -21,13 +22,14 @@ def main():
         "error_log": error_log,
         "updated_at": int(time.time()),
     }
-    response = requests.patch(
-        f"{base}/{path}.json",
-        params={"auth": secret},
-        json=payload,
-        timeout=20,
+    request = Request(
+        f"{base}/{path}.json?{urlencode({'auth': secret})}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="PATCH",
     )
-    response.raise_for_status()
+    with urlopen(request, timeout=20):
+        pass
     print("Failure details recorded for job.")
 
 

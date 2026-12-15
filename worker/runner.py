@@ -1,5 +1,4 @@
 """GitHub Actions runner for SAIF AI jobs stored in Firebase."""
-import glob
 import json
 import os
 import pathlib
@@ -106,6 +105,7 @@ def run(command, **kwargs):
     timeout = kwargs.pop("timeout", None)
     cwd = kwargs.pop("cwd", None)
     env = kwargs.pop("env", None)
+    check = kwargs.pop("check", True)
     if kwargs:
         raise TypeError(f"Unsupported subprocess options: {', '.join(kwargs)}")
     process = subprocess.Popen(
@@ -145,7 +145,7 @@ def run(command, **kwargs):
         print(clean_line, end="", flush=True)
     return_code = process.wait()
     output = "".join(captured)
-    if return_code:
+    if return_code and check:
         raise subprocess.CalledProcessError(return_code, "build/render command", output=output)
     return subprocess.CompletedProcess(command, return_code, stdout=output)
 
@@ -163,26 +163,246 @@ def check_duration(path, claimed=None):
     return duration
 
 
+def _project_roots(extracted):
+    extracted = pathlib.Path(extracted)
+    roots = [extracted]
+    roots.extend(sorted((path for path in extracted.iterdir() if path.is_dir()), key=lambda path: path.name.lower()))
+    return roots
+
+
+def _has_any(path, candidates):
+    return any((path / candidate).is_file() for candidate in candidates)
+
+
+def _android_source_layout(path):
+    layouts = (
+        ("src/main/AndroidManifest.xml", ("src/main/java", "src/main/kotlin", "src/main/res")),
+        ("app/src/main/AndroidManifest.xml", ("app/src/main/java", "app/src/main/kotlin", "app/src/main/res")),
+        ("AndroidManifest.xml", ("java", "kotlin", "res", "src/main/java", "src/main/kotlin", "src/main/res")),
+    )
+    for manifest, directories in layouts:
+        if (path / manifest).is_file() and any((path / directory).is_dir() for directory in directories):
+            return manifest, directories
+    return None
+
+
+def _is_native_android(path):
+    gradle_files = (
+        "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
+        "app/build.gradle", "app/build.gradle.kts",
+    )
+    if _has_any(path, gradle_files) or (path / "gradlew").is_file():
+        return True
+    return _android_source_layout(path) is not None
+
+
+def _find_html_root(path):
+    for candidate in _project_roots(path):
+        if (candidate / "index.html").is_file():
+            return candidate
+    return None
+
+
+def _top_level_listing(path):
+    entries = sorted((item.name + ("/" if item.is_dir() else "") for item in pathlib.Path(path).iterdir()), key=str.lower)
+    return ", ".join(entries[:60]) or "(empty archive)"
+
+
+def _copy_android_sources(source_root, destination):
+    """Copy the conventional source/resource layout into generated Gradle files."""
+    manifest_options = ("src/main/AndroidManifest.xml", "app/src/main/AndroidManifest.xml", "AndroidManifest.xml")
+    manifest = next((source_root / item for item in manifest_options if (source_root / item).is_file()), None)
+    if manifest:
+        target = destination / "app/src/main/AndroidManifest.xml"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(manifest, target)
+    mappings = (
+        ("src/main/java", "app/src/main/java"),
+        ("src/main/kotlin", "app/src/main/kotlin"),
+        ("src/main/res", "app/src/main/res"),
+        ("java", "app/src/main/java"),
+        ("kotlin", "app/src/main/kotlin"),
+        ("res", "app/src/main/res"),
+    )
+    for source_name, target_name in mappings:
+        source = source_root / source_name
+        target = destination / target_name
+        if source.is_dir() and not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(source, target)
+
+
+def _write_generated_gradle_project(project_dir, *, namespace="com.saif.generated", kotlin=False):
+    project_dir.mkdir(parents=True, exist_ok=True)
+    (project_dir / "settings.gradle").write_text("""pluginManagement {
+    repositories { google(); mavenCentral(); gradlePluginPortal() }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories { google(); mavenCentral() }
+}
+rootProject.name = 'SaifGeneratedAndroid'
+include(':app')
+""", encoding="utf-8")
+    root_plugins = ["plugins {", "    id 'com.android.application' version '8.6.1' apply false"]
+    if kotlin:
+        root_plugins.append("    id 'org.jetbrains.kotlin.android' version '2.0.21' apply false")
+    root_plugins.append("}")
+    (project_dir / "build.gradle").write_text("\n".join(root_plugins) + "\n", encoding="utf-8")
+    app_plugins = "plugins { id 'com.android.application'"
+    if kotlin:
+        app_plugins += "; id 'org.jetbrains.kotlin.android'"
+    app_plugins += " }"
+    app_gradle = project_dir / "app/build.gradle"
+    app_gradle.parent.mkdir(parents=True, exist_ok=True)
+    app_gradle.write_text(f"""{app_plugins}
+android {{
+    namespace '{namespace}'
+    compileSdk 35
+    defaultConfig {{
+        applicationId '{namespace}'
+        minSdk 23
+        targetSdk 35
+        versionCode 1
+        versionName '1.0'
+    }}
+}}
+""", encoding="utf-8")
+
+
+def _generate_minimal_native_project(source_root):
+    project_dir = WORK / "generated-native"
+    if project_dir.exists():
+        shutil.rmtree(project_dir)
+    has_kotlin = any((source_root / candidate).is_dir() for candidate in ("kotlin", "src/main/kotlin", "app/src/main/kotlin"))
+    _write_generated_gradle_project(project_dir, kotlin=has_kotlin)
+    _copy_android_sources(source_root, project_dir)
+    return project_dir
+
+
+def _generate_webview_project(html_root):
+    project_dir = WORK / "generated-webview"
+    if project_dir.exists():
+        shutil.rmtree(project_dir)
+    _write_generated_gradle_project(project_dir, namespace="com.saif.webview")
+    assets = project_dir / "app/src/main/assets"
+    shutil.copytree(html_root, assets, dirs_exist_ok=True)
+    java_dir = project_dir / "app/src/main/java/com/saif/webview"
+    java_dir.mkdir(parents=True, exist_ok=True)
+    (java_dir / "MainActivity.java").write_text("""package com.saif.webview;
+import android.app.Activity;
+import android.os.Bundle;
+import android.webkit.WebView;
+import android.webkit.WebSettings;
+public final class MainActivity extends Activity {
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        WebView view = new WebView(this);
+        WebSettings settings = view.getSettings();
+        settings.setJavaScriptEnabled(true);
+        view.setWebChromeClient(new android.webkit.WebChromeClient());
+        setContentView(view);
+        view.loadUrl("file:///android_asset/index.html");
+    }
+}
+""", encoding="utf-8")
+    manifest = project_dir / "app/src/main/AndroidManifest.xml"
+    manifest.write_text("""<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:theme="@android:style/Theme.Material.Light.NoActionBar" android:label="SAIF AI App">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+""", encoding="utf-8")
+    return project_dir
+
+
+def _run_android_build(project_dir, build_type):
+    wrapper = project_dir / "gradlew"
+    if wrapper.is_file():
+        run(["chmod", "+x", "gradlew"], cwd=project_dir)
+        command = ["./gradlew"]
+    else:
+        if not shutil.which("gradle"):
+            raise RuntimeError("Gradle is unavailable; Android project could not be built.")
+        command = ["gradle"]
+    task = "assembleRelease" if build_type == "release" else "assembleDebug"
+    run(command + ["clean", task, "--no-daemon", "--stacktrace"], cwd=project_dir, timeout=900)
+    output_root = project_dir / "app/build/outputs/apk"
+    apks = sorted(output_root.glob(f"**/{build_type}/**/*.apk")) if output_root.exists() else []
+    if not apks:
+        apks = sorted(project_dir.glob(f"**/outputs/apk/**/{build_type}/**/*.apk"))
+    if not apks:
+        apks = sorted(project_dir.glob("**/outputs/apk/**/*.apk"))
+    if not apks:
+        raise ValueError("Android build completed but no APK output was found.")
+    return _ensure_signed_aligned_apk(apks[0])
+
+
+def _ensure_signed_aligned_apk(apk_path):
+    build_tools = pathlib.Path(os.environ.get("ANDROID_HOME", os.environ.get("ANDROID_SDK_ROOT", ""))) / "build-tools" / "35.0.0"
+    zipalign = shutil.which("zipalign") or (str(build_tools / "zipalign") if (build_tools / "zipalign").is_file() else None)
+    apksigner = shutil.which("apksigner") or (str(build_tools / "apksigner") if (build_tools / "apksigner").is_file() else None)
+    if not zipalign or not apksigner:
+        raise RuntimeError("Android zipalign/apksigner tools are unavailable.")
+    apk_path = pathlib.Path(apk_path)
+    aligned_check = run([zipalign, "-c", "4", str(apk_path)], check=False)
+    signed_check = run([apksigner, "verify", str(apk_path)], check=False)
+    if aligned_check.returncode == 0 and signed_check.returncode == 0:
+        return apk_path
+    aligned = WORK / "worker-aligned.apk"
+    run([zipalign, "-f", "4", str(apk_path), str(aligned)])
+    keystore = WORK / "worker-debug.keystore"
+    if not keystore.is_file():
+        run([
+            "keytool", "-genkeypair", "-noprompt", "-keystore", str(keystore),
+            "-storepass", "android", "-keypass", "android", "-alias", "androiddebugkey",
+            "-dname", "CN=Android Debug,O=Android,C=US", "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
+        ], timeout=60)
+    signed = WORK / "worker-signed.apk"
+    run([
+        apksigner, "sign", "--ks", str(keystore), "--ks-pass", "pass:android",
+        "--key-pass", "pass:android", "--out", str(signed), str(aligned),
+    ])
+    run([apksigner, "verify", str(signed)])
+    run([zipalign, "-c", "4", str(signed)])
+    return signed
+
+
 def compile_apk(payload, task_type, source_url, token):
     zip_path = WORK / "source.zip"
     if task_type == "apk_compile":
-        download_drive(payload.get("sourceZipFileId"), zip_path, token)
+        download_drive(payload.get("sourceZipFileId") or payload.get("input_file_id"), zip_path, token)
         build_type = str(payload.get("buildType", "debug")).lower()
     else:
         download(source_url, zip_path)
         build_type = "debug"
-    safe_extract(zip_path, WORK / "project")
-    wrappers = glob.glob(str(WORK / "project" / "**" / "gradlew"), recursive=True)
-    if not wrappers:
-        raise ValueError("Project mein gradlew nahi mila.")
-    project_dir = pathlib.Path(wrappers[0]).parent
-    run(["chmod", "+x", "gradlew"], cwd=project_dir)
-    gradle_task = "assembleRelease" if build_type == "release" else "assembleDebug"
-    run(["./gradlew", gradle_task, "--no-daemon", "--stacktrace"], cwd=project_dir, timeout=900)
-    apks = glob.glob(str(project_dir / "**" / "outputs" / "apk" / "**" / "*.apk"), recursive=True)
-    if not apks:
-        raise ValueError("APK compile hua par output file nahi mili.")
-    return pathlib.Path(apks[0])
+    extracted = WORK / "project"
+    safe_extract(zip_path, extracted)
+    roots = _project_roots(extracted)
+    native_root = next((root for root in roots if _is_native_android(root)), None)
+    html_root = None if native_root else _find_html_root(extracted)
+    if native_root:
+        # Plain manifest/source/resource drops get a minimal Android Gradle app;
+        # established Gradle projects remain unmodified.
+        if not _has_any(native_root, ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "app/build.gradle", "app/build.gradle.kts")):
+            native_root = _generate_minimal_native_project(native_root)
+        return _run_android_build(native_root, build_type)
+    if html_root:
+        # Plain web bundles are wrapped as an Android WebView app. A prebuilt
+        # Gradle HTML project is still handled by its existing Gradle project.
+        if _is_native_android(html_root):
+            return _run_android_build(html_root, build_type)
+        return _run_android_build(_generate_webview_project(html_root), build_type)
+    raise ValueError(
+        "No valid native Android project or index.html was found. Extracted top-level files: "
+        + _top_level_listing(extracted)
+    )
 
 
 def compile_single_video(source_url, token, output_path):
@@ -359,12 +579,13 @@ def main():
     })
 
 
-try:
-    pathlib.Path(LOG_PATH).parent.mkdir(parents=True, exist_ok=True)
-    pathlib.Path(LOG_PATH).write_text("", encoding="utf-8")
-    main()
-except Exception as error:
-    # The workflow-level tee captures this line; the dedicated failure handler
-    # builds the sanitized, bounded RTDB error contract from the same log.
-    print("JOB FAILED:", sanitize(error), flush=True)
-    sys.exit(1)
+if __name__ == "__main__":
+    try:
+        pathlib.Path(LOG_PATH).parent.mkdir(parents=True, exist_ok=True)
+        pathlib.Path(LOG_PATH).write_text("", encoding="utf-8")
+        main()
+    except Exception as error:
+        # The workflow-level tee captures this line; the dedicated failure handler
+        # builds the sanitized, bounded RTDB error contract from the same log.
+        print("JOB FAILED:", sanitize(error), flush=True)
+        sys.exit(1)
