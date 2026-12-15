@@ -35,7 +35,7 @@ concurrency:
 jobs:
   process-task:
     runs-on: ubuntu-latest
-    timeout-minutes: 18
+    timeout-minutes: 25
     steps:
       - name: Checkout Worker
         uses: actions/checkout@v4
@@ -45,12 +45,34 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Initialize worker error log
+        run: truncate -s 0 /tmp/saif_job_run.log
+
       - name: Setup Java 17 for APK builds
         if: ${{ github.event.inputs.task_type == 'apk' || github.event.inputs.task_type == 'apk_compile' }}
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
+
+      - name: Setup pinned Gradle for APK builds without a wrapper
+        if: ${{ github.event.inputs.task_type == 'apk' || github.event.inputs.task_type == 'apk_compile' }}
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Setup Android SDK
+        if: ${{ github.event.inputs.task_type == 'apk' || github.event.inputs.task_type == 'apk_compile' }}
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: '12266719'
+          accept-android-sdk-licenses: true
+
+      - name: Install Android API and build tools
+        if: ${{ github.event.inputs.task_type == 'apk' || github.event.inputs.task_type == 'apk_compile' }}
+        run: |
+          set -o pipefail
+          sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0" 2>&1 | python worker/sanitize_stream.py | tee -a /tmp/saif_job_run.log
 
       - name: Setup Node for motion graphics rendering
         if: ${{ github.event.inputs.task_type == 'motion_graphics_render' }}
@@ -60,10 +82,11 @@ jobs:
 
       - name: Install task dependencies
         run: |
-          python -m pip install --disable-pip-version-check requests
+          set -o pipefail
+          python -m pip install --disable-pip-version-check requests 2>&1 | python worker/sanitize_stream.py | tee -a /tmp/saif_job_run.log
           if [ "${{ github.event.inputs.task_type }}" = "motion_graphics_render" ]; then
-            npm install --no-save playwright
-            npx playwright install --with-deps chromium
+            npm install --no-save playwright 2>&1 | python worker/sanitize_stream.py | tee -a /tmp/saif_job_run.log
+            npx playwright install --with-deps chromium 2>&1 | python worker/sanitize_stream.py | tee -a /tmp/saif_job_run.log
           fi
 
       - name: Execute structured Firebase job
@@ -79,16 +102,28 @@ jobs:
           TASK_TYPE: ${{ github.event.inputs.task_type }}
           SOURCE_URL: ${{ github.event.inputs.source_url }}
           OUTPUT_NAME: ${{ github.event.inputs.output_name }}
-        run: python worker/runner.py
+        run: |
+          set -o pipefail
+          python worker/runner.py 2>&1 | tee -a /tmp/saif_job_run.log
 
-      - name: Unlock user if the worker failed or timed out
-        if: failure() || cancelled()
+      - name: Record sanitized failure details
+        if: failure()
         env:
           FIREBASE_DB_URL: ${{ secrets.FIREBASE_DB_URL }}
           FIREBASE_DB_SECRET: ${{ secrets.FIREBASE_DB_SECRET }}
           USER_ID: ${{ github.event.inputs.user_id }}
           JOB_ID: ${{ github.event.inputs.job_id }}
-        run: |
-          curl --fail-with-body -sS -X PATCH "$FIREBASE_DB_URL/jobs/$USER_ID/$JOB_ID.json?auth=$FIREBASE_DB_SECRET" \
-            -d '{"status":"failed","error":"Job timed out (18m limit) or crashed"}' > /dev/null || true
-          curl -sS -X DELETE "$FIREBASE_DB_URL/users/$USER_ID/active_job.json?auth=$FIREBASE_DB_SECRET" > /dev/null || true
+        run: python3 worker/report_failure.py
+
+      - name: Always clean input archive and unlock user active job
+        if: always()
+        env:
+          FIREBASE_DB_URL: ${{ secrets.FIREBASE_DB_URL }}
+          FIREBASE_DB_SECRET: ${{ secrets.FIREBASE_DB_SECRET }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          USER_ID: ${{ github.event.inputs.user_id }}
+          JOB_ID: ${{ github.event.inputs.job_id }}
+          TASK_TYPE: ${{ github.event.inputs.task_type }}
+        run: python3 worker/unlock_job.py
