@@ -3,12 +3,17 @@ import glob
 import json
 import os
 import pathlib
+import queue
 import shutil
 import subprocess
+import sys
+import threading
 import time
 import zipfile
 
 import requests
+
+from error_utils import LOG_PATH, register_secret, sanitize
 
 MAX_BYTES = 209_715_200
 MAX_DURATION = 240
@@ -53,7 +58,9 @@ def drive_token():
         "grant_type": "refresh_token",
     }, timeout=20)
     response.raise_for_status()
-    return response.json()["access_token"]
+    access_token = response.json()["access_token"]
+    register_secret(access_token)
+    return access_token
 
 
 def download(url, destination, headers=None):
@@ -95,14 +102,59 @@ def safe_extract(zip_path, destination):
 
 
 def run(command, **kwargs):
-    subprocess.run(command, check=True, **kwargs)
+    """Stream command output to the workflow log without exposing raw secrets."""
+    timeout = kwargs.pop("timeout", None)
+    cwd = kwargs.pop("cwd", None)
+    env = kwargs.pop("env", None)
+    if kwargs:
+        raise TypeError(f"Unsupported subprocess options: {', '.join(kwargs)}")
+    process = subprocess.Popen(
+        command, cwd=cwd, env=env, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True, bufsize=1,
+    )
+    lines = queue.Queue()
+
+    def read_output():
+        for line in process.stdout:
+            lines.put(line)
+        lines.put(None)
+
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
+    captured = []
+    captured_size = 0
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    ended = False
+    while not ended:
+        remaining = None if deadline is None else max(0, deadline - time.monotonic())
+        try:
+            line = lines.get(timeout=remaining)
+        except queue.Empty:
+            process.kill()
+            process.wait()
+            reader.join(timeout=1)
+            raise RuntimeError(f"Command timed out after {timeout} seconds.")
+        if line is None:
+            ended = True
+            continue
+        clean_line = sanitize(line)
+        if captured_size < 10000:
+            kept = clean_line[:10000 - captured_size]
+            captured.append(kept)
+            captured_size += len(kept)
+        print(clean_line, end="", flush=True)
+    return_code = process.wait()
+    output = "".join(captured)
+    if return_code:
+        raise subprocess.CalledProcessError(return_code, "build/render command", output=output)
+    return subprocess.CompletedProcess(command, return_code, stdout=output)
 
 
 def check_duration(path, claimed=None):
-    result = subprocess.check_output([
+    result = run([
         "ffprobe", "-v", "error", "-show_entries", "format=duration",
         "-of", "default=noprint_wrappers=1:nokey=1", str(path),
-    ], text=True).strip()
+    ]).stdout.strip()
     duration = float(result or 0)
     if duration > MAX_DURATION:
         raise ValueError("Video duration exceeds the 4 minute cloud limit (240 seconds).")
@@ -175,10 +227,10 @@ def compile_video_assets(payload, token, output_path):
     audio_id = audio_id or (audio_assets[0].get("fileId") if audio_assets else None)
     if audio_id:
         audio_path = download_drive(audio_id, WORK / "mix-audio", token)
-        audio_probe = subprocess.run([
+        audio_probe = run([
             "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=index",
             "-of", "csv=p=0", str(joined),
-        ], capture_output=True, text=True, check=True).stdout.strip()
+        ]).stdout.strip()
         command = ["ffmpeg", "-y", "-i", str(joined), "-i", str(audio_path)]
         if audio_probe:
             command += ["-filter_complex", "[0:a][1:a]amix=inputs=2:duration=first:dropout_transition=2[a]",
@@ -308,13 +360,11 @@ def main():
 
 
 try:
+    pathlib.Path(LOG_PATH).parent.mkdir(parents=True, exist_ok=True)
+    pathlib.Path(LOG_PATH).write_text("", encoding="utf-8")
     main()
 except Exception as error:
-    print("JOB FAILED:", str(error))
-    try:
-        fb_patch(f"jobs/{USER_ID}/{JOB_ID}", {"status": "failed", "error": str(error), "completed_at": int(time.time())})
-    finally:
-        fb_delete(f"users/{USER_ID}/active_job")
-    raise
-else:
-    fb_delete(f"users/{USER_ID}/active_job")
+    # The workflow-level tee captures this line; the dedicated failure handler
+    # builds the sanitized, bounded RTDB error contract from the same log.
+    print("JOB FAILED:", sanitize(error), flush=True)
+    sys.exit(1)
