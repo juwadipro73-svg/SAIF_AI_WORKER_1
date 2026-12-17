@@ -80,10 +80,23 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Install task dependencies
+      - name: Install Python worker dependencies
         run: |
           set -o pipefail
           python -m pip install --disable-pip-version-check requests 2>&1 | python worker/sanitize_stream.py | tee -a /tmp/saif_job_run.log
+
+      - name: Install and verify video tools and fonts
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core fonts-noto-core
+          ffmpeg -version
+          ffprobe -version
+          python -c "import shutil; assert shutil.which('ffmpeg') and shutil.which('ffprobe')"
+
+      - name: Install task dependencies
+        run: |
+          set -o pipefail
           if [ "${{ github.event.inputs.task_type }}" = "motion_graphics_render" ]; then
             npm install --no-save playwright 2>&1 | python worker/sanitize_stream.py | tee -a /tmp/saif_job_run.log
             npx playwright install --with-deps chromium 2>&1 | python worker/sanitize_stream.py | tee -a /tmp/saif_job_run.log
@@ -115,6 +128,19 @@ jobs:
           JOB_ID: ${{ github.event.inputs.job_id }}
         run: python3 worker/report_failure.py
 
+      - name: Always clean worker staging files
+        if: always()
+        env:
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+          FIREBASE_DB_URL: ${{ secrets.FIREBASE_DB_URL }}
+          FIREBASE_DB_SECRET: ${{ secrets.FIREBASE_DB_SECRET }}
+          USER_ID: ${{ github.event.inputs.user_id }}
+          JOB_ID: ${{ github.event.inputs.job_id }}
+        run: python3 worker/drive_cleanup.py
+
       - name: Always clean input archive and unlock user active job
         if: always()
         env:
@@ -123,6 +149,7 @@ jobs:
           GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
           GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
           GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
           USER_ID: ${{ github.event.inputs.user_id }}
           JOB_ID: ${{ github.event.inputs.job_id }}
           TASK_TYPE: ${{ github.event.inputs.task_type }}

@@ -92,6 +92,8 @@ test("dispatch rejects video duration beyond four minutes", async () => {
 
 test("upload-url creates a Drive resumable session and returns its location", async () => {
   Object.assign(process.env, {
+    FIREBASE_DB_URL: "https://example-default-rtdb.firebaseio.com",
+    FIREBASE_DB_SECRET: "db-secret",
     GDRIVE_CLIENT_ID: "client-id",
     GDRIVE_CLIENT_SECRET: "client-secret",
     GDRIVE_REFRESH_TOKEN: "refresh-token",
@@ -102,6 +104,9 @@ test("upload-url creates a Drive resumable session and returns its location", as
     calls.push({ url: String(url), options });
     if (String(url).includes("identitytoolkit")) {
       return { ok: true, json: async () => ({ users: [{ localId: "user-1" }] }) };
+    }
+    if (String(url).includes("/users/user-1/daily/")) {
+      return { ok: true, json: async () => 0 };
     }
     if (String(url).includes("oauth2.googleapis.com")) {
       return { ok: true, json: async () => ({ access_token: "fresh-token" }) };
@@ -125,5 +130,5 @@ test("upload-url rejects oversized uploads before contacting Google", async () =
   };
   const response = await invoke(uploadUrl, { filename: "large.mp4", mimeType: "video/mp4", sizeBytes: 209715201 });
   assert.equal(response.statusCode, 413);
-  assert.equal(response.body.error, "File exceeds 200 MB cloud limit; use local processing");
+  assert.equal(response.body.error, "File exceeds 200 MB SAIF AI Server limit; switching to on-device processing.");
 });
