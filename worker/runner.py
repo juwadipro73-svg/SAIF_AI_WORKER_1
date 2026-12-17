@@ -1,5 +1,6 @@
 """GitHub Actions runner for SAIF AI jobs stored in Firebase."""
 import json
+import math
 import os
 import pathlib
 import queue
@@ -13,6 +14,8 @@ import zipfile
 import requests
 
 from error_utils import LOG_PATH, register_secret, sanitize
+import drive_cleanup
+from unlock_job import _delete_temporary_source
 
 MAX_BYTES = 209_715_200
 MAX_DURATION = 240
@@ -156,11 +159,43 @@ def check_duration(path, claimed=None):
         "-of", "default=noprint_wrappers=1:nokey=1", str(path),
     ]).stdout.strip()
     duration = float(result or 0)
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("Video has an invalid or empty duration.")
     if duration > MAX_DURATION:
         raise ValueError("Video duration exceeds the 4 minute cloud limit (240 seconds).")
     if claimed and duration > float(claimed) + 2:
         raise ValueError("Rendered video duration is longer than the requested duration.")
     return duration
+
+
+def validate_final_video(path):
+    """Reject broken or unsupported output before upload and completion."""
+    path = pathlib.Path(path)
+    if not path.is_file() or path.stat().st_size == 0:
+        raise ValueError("Rendered video is empty or missing.")
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries",
+         "format=duration,format_name:stream=codec_type,codec_name,pix_fmt",
+         "-of", "json", str(path)], capture_output=True, text=True, timeout=60,
+    )
+    if probe.returncode:
+        raise ValueError("ffprobe could not read the rendered video.")
+    try:
+        info = json.loads(probe.stdout)
+        duration = float(info["format"]["duration"])
+        streams = info["streams"]
+        videos = [stream for stream in streams if stream.get("codec_type") == "video"]
+        audio = [stream for stream in streams if stream.get("codec_type") == "audio"]
+        if (not math.isfinite(duration) or duration <= 0 or duration > MAX_DURATION
+                or "mp4" not in info["format"]["format_name"].split(",")
+                or not videos or videos[0].get("codec_name") != "h264"
+                or videos[0].get("pix_fmt") != "yuv420p"
+                or any(stream.get("codec_name") != "aac" for stream in audio)):
+            raise ValueError("Rendered video has invalid duration, container or codecs.")
+    except (KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise ValueError("ffprobe returned incomplete video metadata.") from exc
+    # Metadata alone can be intact even when frames are damaged.
+    run(["ffmpeg", "-v", "error", "-xerror", "-i", str(path), "-f", "null", "-"], timeout=240)
 
 
 def _project_roots(extracted):
@@ -411,7 +446,7 @@ def compile_single_video(source_url, token, output_path):
     check_duration(input_path)
     run([
         "ffmpeg", "-y", "-i", str(input_path), "-c:v", "libx264", "-preset", "veryfast",
-        "-crf", "23", "-c:a", "aac", "-b:a", "128k", str(output_path),
+        "-crf", "23", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(output_path),
     ])
     return output_path
 
@@ -457,10 +492,10 @@ def compile_video_assets(payload, token, output_path):
                         "-map", "0:v:0", "-map", "[a]"]
         else:
             command += ["-map", "0:v:0", "-map", "1:a:0"]
-        command += ["-c:v", "copy", "-c:a", "aac", "-shortest", str(output_path)]
+        command += ["-c:v", "copy", "-c:a", "aac", "-shortest", "-movflags", "+faststart", str(output_path)]
         run(command)
     else:
-        shutil.copyfile(joined, output_path)
+        run(["ffmpeg", "-y", "-i", str(joined), "-c", "copy", "-movflags", "+faststart", str(output_path)])
     check_duration(output_path, payload.get("durationSec"))
     return output_path
 
@@ -477,7 +512,7 @@ def render_motion_graphics(payload, token, output_path):
             raise ValueError("Motion graphics bundle must contain an HTML entry file.")
         html_path = candidates[0]
     else:
-        code = payload.get("code", "")
+        code = payload.get("code") or payload.get("inlineCode") or payload.get("inline_code") or ""
         html = code if "<html" in code.lower() else f"<!doctype html><html><head><meta charset='utf-8'></head><body><script>{code}</script></body></html>"
         html_path = WORK / "motion" / "index.html"
         html_path.parent.mkdir(parents=True, exist_ok=True)
@@ -516,7 +551,7 @@ def render_motion_graphics(payload, token, output_path):
     if audio_id:
         audio_path = download_drive(audio_id, WORK / "motion-audio", token)
         command += ["-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-shortest"]
-    command += ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", str(output_path)]
+    command += ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(output_path)]
     run(command)
     check_duration(output_path, duration)
     return output_path
@@ -530,6 +565,11 @@ def main():
     output_name = str(task.get("outputName") or task.get("output_name") or FALLBACK_OUTPUT or f"{JOB_ID}.out")
     if pathlib.Path(output_name).name != output_name:
         raise ValueError("outputName must be a filename, not a path.")
+    if task_type in ("video", "video_compile", "motion_graphics_render"):
+        if not all(shutil.which(binary) for binary in ("ffmpeg", "ffprobe")):
+            raise RuntimeError("Video rendering requires ffmpeg and ffprobe on PATH.")
+        if not output_name.lower().endswith(".mp4"):
+            output_name = f"saif_ai_{JOB_ID}.mp4"
     token = {"Authorization": f"Bearer {drive_token()}"}
     WORK.mkdir(exist_ok=True)
     output_path = WORK / output_name
@@ -554,10 +594,13 @@ def main():
 
     if downloaded_bytes > MAX_BYTES:
         raise ValueError("Total downloaded assets exceed 200 MB cloud limit.")
+    if task_type in ("video", "video_compile", "motion_graphics_render"):
+        validate_final_video(result)
     if result.stat().st_size > MAX_BYTES:
         raise ValueError("Output file exceeds the 200 MB cloud limit.")
     output_name = output_path.name if result != output_path else output_name
-    metadata = {"name": output_name, "parents": [os.environ["GDRIVE_FOLDER_ID"].strip()]}
+    metadata = {"name": output_name, "parents": [os.environ["GDRIVE_FOLDER_ID"].strip()],
+                "appProperties": {"saif_worker_staging": "true"}}
     with result.open("rb") as source_file:
         response = requests.post(
             "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true",
@@ -567,9 +610,15 @@ def main():
         )
     response.raise_for_status()
     file_id = response.json()["id"]
+    drive_cleanup.remember(file_id)
     requests.post(
         f"https://www.googleapis.com/drive/v3/files/{file_id}/permissions?supportsAllDrives=true",
         headers=token, json={"role": "reader", "type": "anyone"}, timeout=20,
+    ).raise_for_status()
+    requests.patch(
+        f"https://www.googleapis.com/drive/v3/files/{file_id}", headers=token,
+        params={"supportsAllDrives": "true"},
+        json={"appProperties": {"saif_worker_staging": None}}, timeout=20,
     ).raise_for_status()
     fb_patch(f"jobs/{USER_ID}/{JOB_ID}", {
         "status": "completed",
@@ -577,13 +626,18 @@ def main():
         "file_name": output_name,
         "completed_at": int(time.time()),
     })
+    drive_cleanup.forget()
 
 
 if __name__ == "__main__":
     try:
         pathlib.Path(LOG_PATH).parent.mkdir(parents=True, exist_ok=True)
         pathlib.Path(LOG_PATH).write_text("", encoding="utf-8")
-        main()
+        try:
+            main()
+        finally:
+            _delete_temporary_source()
+            drive_cleanup.cleanup()
     except Exception as error:
         # The workflow-level tee captures this line; the dedicated failure handler
         # builds the sanitized, bounded RTDB error contract from the same log.
