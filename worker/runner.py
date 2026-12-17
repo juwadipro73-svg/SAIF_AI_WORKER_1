@@ -3,6 +3,7 @@ import json
 import math
 import os
 import pathlib
+import signal
 import queue
 import shutil
 import subprocess
@@ -10,6 +11,7 @@ import sys
 import threading
 import time
 import zipfile
+from html.parser import HTMLParser
 
 import requests
 
@@ -95,6 +97,8 @@ def download_drive(file_id, destination, headers):
 def safe_extract(zip_path, destination):
     destination = pathlib.Path(destination).resolve()
     destination.mkdir(parents=True, exist_ok=True)
+    if not zipfile.is_zipfile(zip_path):
+        raise ValueError("Input archive is not a valid ZIP file.")
     with zipfile.ZipFile(zip_path) as archive:
         for entry in archive.infolist():
             target = (destination / entry.filename).resolve()
@@ -113,30 +117,45 @@ def run(command, **kwargs):
         raise TypeError(f"Unsupported subprocess options: {', '.join(kwargs)}")
     process = subprocess.Popen(
         command, cwd=cwd, env=env, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, text=True, bufsize=1,
+        stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1, start_new_session=True,
     )
     lines = queue.Queue()
 
     def read_output():
-        for line in process.stdout:
-            lines.put(line)
-        lines.put(None)
+        try:
+            for line in process.stdout:
+                lines.put(line)
+        finally:
+            lines.put(None)
 
     reader = threading.Thread(target=read_output, daemon=True)
     reader.start()
     captured = []
     captured_size = 0
     deadline = time.monotonic() + timeout if timeout is not None else None
+
+    def kill_process_group():
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    def raise_timeout():
+        kill_process_group()
+        process.wait()
+        reader.join(timeout=1)
+        process.stdout.close()
+        raise RuntimeError(f"Command timed out after {timeout} seconds.")
+
     ended = False
     while not ended:
-        remaining = None if deadline is None else max(0, deadline - time.monotonic())
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            raise_timeout()
         try:
             line = lines.get(timeout=remaining)
         except queue.Empty:
-            process.kill()
-            process.wait()
-            reader.join(timeout=1)
-            raise RuntimeError(f"Command timed out after {timeout} seconds.")
+            raise_timeout()
         if line is None:
             ended = True
             continue
@@ -146,7 +165,17 @@ def run(command, **kwargs):
             captured.append(kept)
             captured_size += len(kept)
         print(clean_line, end="", flush=True)
-    return_code = process.wait()
+    try:
+        remaining = None if deadline is None else max(0, deadline - time.monotonic())
+        return_code = process.wait(timeout=remaining)
+    except subprocess.TimeoutExpired as exc:
+        kill_process_group()
+        process.wait()
+        reader.join(timeout=1)
+        process.stdout.close()
+        raise RuntimeError(f"Command timed out after {timeout} seconds.") from exc
+    reader.join(timeout=1)
+    process.stdout.close()
     output = "".join(captured)
     if return_code and check:
         raise subprocess.CalledProcessError(return_code, "build/render command", output=output)
@@ -458,18 +487,54 @@ def compile_video_assets(payload, token, output_path):
     if not video_assets:
         raise ValueError("video_compile needs at least one video asset.")
     normalized = []
+    total_duration = 0.0
     for index, asset in enumerate(video_assets):
         source = download_drive(asset["fileId"], WORK / f"clip-{index}-source", token)
-        trim_start = max(0.0, float(asset.get("trimStart", 0) or 0))
+        trim_start = float(asset.get("trimStart", 0) or 0)
         trim_end = asset.get("trimEnd")
-        if trim_end is not None and float(trim_end) <= trim_start:
-            raise ValueError(f"assets[{index}].trimEnd must be after trimStart.")
-        clip_path = WORK / f"clip-{index}.mp4"
-        command = ["ffmpeg", "-y", "-ss", str(trim_start), "-i", str(source)]
+        if not math.isfinite(trim_start) or trim_start < 0:
+            raise ValueError(f"assets[{index}].trimStart must be non-negative.")
         if trim_end is not None:
-            command += ["-t", str(float(trim_end) - trim_start)]
-        command += ["-vf", "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "128k", str(clip_path)]
+            trim_end = float(trim_end)
+            if not math.isfinite(trim_end) or trim_end <= trim_start:
+                raise ValueError(f"assets[{index}].trimEnd must be after trimStart.")
+        kind = str(asset.get("type", "video")).lower()
+        is_image = kind in ("image", "photo", "still")
+        if is_image:
+            duration = trim_end - trim_start if trim_end is not None else float(asset.get("durationSec", 5))
+            if not math.isfinite(duration) or duration <= 0 or duration > MAX_DURATION:
+                raise ValueError(f"assets[{index}].durationSec must be between 0 and 240 seconds.")
+        else:
+            raw_duration = run([
+                "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1", str(source),
+            ]).stdout.strip()
+            source_duration = float(raw_duration or 0)
+            end = min(source_duration, trim_end) if trim_end is not None else source_duration
+            duration = end - trim_start
+            if not math.isfinite(duration) or duration <= 0 or duration > MAX_DURATION:
+                raise ValueError(f"assets[{index}] has an invalid or excessive duration.")
+        total_duration += duration
+        if total_duration > MAX_DURATION:
+            raise ValueError("Video duration exceeds the 4 minute cloud limit (240 seconds).")
+        clip_path = WORK / f"clip-{index}.mp4"
+        command = ["ffmpeg", "-y"]
+        if is_image:
+            command += ["-loop", "1", "-framerate", "30", "-i", str(source)]
+            has_audio = False
+        else:
+            command += ["-ss", str(trim_start), "-i", str(source)]
+            has_audio = bool(run([
+                "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=index",
+                "-of", "csv=p=0", str(source),
+            ]).stdout.strip())
+        if not has_audio:
+            command += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+        command += ["-t", str(duration)]
+        command += ["-map", "0:v:0", "-map", "0:a:0" if has_audio else "1:a:0",
+                    "-vf", "scale=1280:720:force_original_aspect_ratio=decrease:out_range=tv,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p",
+                    "-af", "apad", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                    "-color_range", "tv", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "128k", "-shortest", str(clip_path)]
         run(command)
         normalized.append(clip_path)
 
@@ -492,7 +557,7 @@ def compile_video_assets(payload, token, output_path):
                         "-map", "0:v:0", "-map", "[a]"]
         else:
             command += ["-map", "0:v:0", "-map", "1:a:0"]
-        command += ["-c:v", "copy", "-c:a", "aac", "-shortest", "-movflags", "+faststart", str(output_path)]
+        command += ["-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart", str(output_path)]
         run(command)
     else:
         run(["ffmpeg", "-y", "-i", str(joined), "-c", "copy", "-movflags", "+faststart", str(output_path)])
@@ -500,11 +565,41 @@ def compile_video_assets(payload, token, output_path):
     return output_path
 
 
+
+def _looks_like_html(content):
+    class TagDetector(HTMLParser):
+        found = False
+        def handle_starttag(self, tag, attrs):
+            self.found = True
+        def handle_startendtag(self, tag, attrs):
+            self.found = True
+        def handle_decl(self, decl):
+            if decl.lower().startswith("doctype html"):
+                self.found = True
+    parser = TagDetector()
+    parser.feed(content)
+    return parser.found
+
+
 def render_motion_graphics(payload, token, output_path):
     bundle = payload.get("bundleFileId")
     if bundle:
         bundle_path = download_drive(bundle, WORK / "bundle.zip", token)
-        safe_extract(bundle_path, WORK / "motion")
+        motion_dir = WORK / "motion"
+        if zipfile.is_zipfile(bundle_path):
+            safe_extract(bundle_path, motion_dir)
+        else:
+            # Drive IDs do not carry a reliable filename or MIME type. Accept
+            # recognizable UTF-8 HTML only, rather than rendering an error page
+            # or treating a corrupt/binary archive as HTML.
+            try:
+                html = bundle_path.read_text(encoding="utf-8-sig")
+            except UnicodeDecodeError as exc:
+                raise ValueError("Motion graphics bundle is neither a ZIP archive nor UTF-8 HTML.") from exc
+            if not _looks_like_html(html):
+                raise ValueError("Motion graphics bundle is neither a ZIP archive nor recognizable HTML.")
+            motion_dir.mkdir(parents=True, exist_ok=True)
+            (motion_dir / "index.html").write_text(html, encoding="utf-8")
         candidates = list((WORK / "motion").rglob("index.html"))
         if not candidates:
             candidates = list((WORK / "motion").rglob("*.html"))
@@ -518,41 +613,23 @@ def render_motion_graphics(payload, token, output_path):
         html_path.parent.mkdir(parents=True, exist_ok=True)
         html_path.write_text(html, encoding="utf-8")
 
-    fps = max(1, min(60, int(payload.get("fps", 30))))
+    duration = float(payload["durationSec"])
+    if not math.isfinite(duration) or duration <= 0 or duration > MAX_DURATION:
+        raise ValueError("Motion graphics duration must be between 0 and 240 seconds.")
+    fps = int(payload.get("fps", 24 if duration > 30 else 30))
+    if not 1 <= fps <= 60:
+        raise ValueError("Motion graphics fps must be between 1 and 60.")
     width, height = [int(value) for value in str(payload.get("resolution", "1280x720")).lower().split("x", 1)]
     if width < 320 or height < 240 or width > 3840 or height > 2160:
         raise ValueError("Motion graphics resolution must be between 320x240 and 3840x2160.")
-    duration = float(payload["durationSec"])
-    if duration <= 0 or duration > MAX_DURATION:
-        raise ValueError("Motion graphics duration must be between 0 and 240 seconds.")
-    frames = WORK / "frames"
-    frames.mkdir(exist_ok=True)
-    capture_script = WORK / "capture-motion.cjs"
-    capture_script.write_text("""const { chromium } = require('playwright');
-(async () => {
- const browser = await chromium.launch({headless:true,args:['--no-sandbox']});
- const page = await browser.newPage({viewport:{width:Number(process.env.WIDTH),height:Number(process.env.HEIGHT)}});
- await page.goto('file://' + process.env.HTML_FILE, {waitUntil:'load'});
- const fps=Number(process.env.FPS), frames=Number(process.env.FRAME_COUNT);
- for(let i=0;i<frames;i++){
-   await page.evaluate(t=>{window.__SAIF_TIME=t;window.dispatchEvent(new CustomEvent('saif:frame',{detail:{time:t}}));},i/fps);
-   await page.screenshot({path:process.env.FRAMES_DIR+'/'+String(i).padStart(6,'0')+'.png'});
- }
- await browser.close();
-})().catch(e=>{console.error(e);process.exit(1)});
-""", encoding="utf-8")
-    frame_count = max(1, int(duration * fps))
-    env = os.environ.copy()
-    env.update({"WIDTH": str(width), "HEIGHT": str(height), "FPS": str(fps), "FRAME_COUNT": str(frame_count),
-                "HTML_FILE": str(html_path.resolve()), "FRAMES_DIR": str(frames.resolve())})
-    run(["node", str(capture_script)], env=env, timeout=720)
-    command = ["ffmpeg", "-y", "-framerate", str(fps), "-i", str(frames / "%06d.png")]
     audio_id = payload.get("audioFileId")
-    if audio_id:
-        audio_path = download_drive(audio_id, WORK / "motion-audio", token)
-        command += ["-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-shortest"]
-    command += ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(output_path)]
-    run(command)
+    audio_path = download_drive(audio_id, WORK / "motion-audio", token) if audio_id else None
+    env = os.environ.copy()
+    env.update({"WIDTH": str(width), "HEIGHT": str(height), "FPS": str(fps),
+                "FRAME_COUNT": str(max(1, math.ceil(duration * fps))),
+                "HTML_FILE": str(html_path.resolve()), "OUTPUT_FILE": str(output_path.resolve()),
+                "FFMPEG": shutil.which("ffmpeg") or "ffmpeg", "AUDIO_FILE": str(audio_path.resolve()) if audio_path else ""})
+    run(["node", str(pathlib.Path(__file__).with_name("capture-motion.cjs"))], env=env, timeout=720)
     check_duration(output_path, duration)
     return output_path
 
